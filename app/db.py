@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS segments (
     state TEXT NOT NULL DEFAULT 'pending',        -- pending | connected | removed
     connected_start INTEGER,
     connected_end INTEGER,
-    connected_orientation TEXT,
+    connected_orientation TEXT,                   -- 登记时的原始朝向，保留不改写
+    orientation_verified INTEGER NOT NULL DEFAULT 1,  -- 0=记号端朝向待核（旧版多珠回文段）
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(work_order_id, label)
 );
@@ -72,6 +73,37 @@ def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
 def init_db(db_path: Optional[str] = None) -> None:
     with connect(db_path) as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """升级已有 SQLite 工单库（旧库缺列时原地补列，不重建表）。
+
+    旧版把多珠回文段的正向/调头视为同一物理摆法，可能按 ``forward`` 推荐并登记。
+    补列时把**旧版已接**的这类多珠段标为“记号端朝向待核”（``orientation_verified=0``），
+    保留其原登记位置与占位；单珠段在旧版只有一种物理摆法，不在此列。
+    """
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(segments)")
+    }
+    if "orientation_verified" in columns:
+        return
+
+    conn.execute(
+        "ALTER TABLE segments ADD COLUMN orientation_verified "
+        "INTEGER NOT NULL DEFAULT 1"
+    )
+    rows = conn.execute(
+        "SELECT id, colors FROM segments WHERE state = 'connected'"
+    ).fetchall()
+    for row in rows:
+        colors = load_colors(row["colors"])
+        # 多珠回文段：正序与逆序珠色相同，旧版未区分记号端在左/在右
+        if len(colors) > 1 and colors == list(reversed(colors)):
+            conn.execute(
+                "UPDATE segments SET orientation_verified = 0 WHERE id = ?",
+                (row["id"],),
+            )
 
 
 @contextmanager
@@ -118,5 +150,11 @@ def row_to_segment(row: sqlite3.Row) -> dict[str, Any]:
         "connected_start": row["connected_start"],
         "connected_end": row["connected_end"],
         "connected_orientation": row["connected_orientation"],
+        "orientation_verified": bool(row["orientation_verified"]),
+        "orientation_status": (
+            ("verified" if row["orientation_verified"] else "pending_review")
+            if row["state"] == "connected"
+            else None
+        ),
         "updated_at": row["updated_at"],
     }

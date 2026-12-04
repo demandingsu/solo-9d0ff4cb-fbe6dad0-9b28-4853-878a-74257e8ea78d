@@ -155,6 +155,41 @@ status, body = call(
 rec = body["analysis"]["segments"][0]["recommended"]
 check("调头推荐 reversed@1", rec["orientation"] == "reversed" and rec["start"] == 1)
 
+# I. 多珠回文段：两头珠序相同，记号端在左/在右都吻合同一组珠位 => 不推荐、不可登记
+status, body = call(
+    "POST",
+    "/api/work-orders",
+    {
+        "base_colors": ["R", "G", "G", "R", "B"],
+        "segments": [{"label": "P", "colors": ["R", "G", "G", "R"]}],
+    },
+)
+ana = body["analysis"]
+p = ana["segments"][0]
+check("多珠回文两种朝向都保留", ana["arrangement_count"] == 2, str(ana["arrangement_count"]))
+check(
+    "多珠回文候选含 forward/reversed 同珠位",
+    {(c["start"], c["orientation"]) for c in p["candidates"]}
+    == {(0, "forward"), (0, "reversed")},
+)
+check("多珠回文不推荐", p["status"] == "ambiguous" and p["recommended"] is None)
+status, _ = call("POST", f"/api/work-orders/{body['work_order']['id']}/register", {})
+check("多珠回文拒绝登记 409", status == 409, str(status))
+
+# 单珠段同一珠位仍只算一种物理摆法 => 可推荐登记
+status, body = call(
+    "POST",
+    "/api/work-orders",
+    {"base_colors": ["R", "G", "B"], "segments": [{"label": "U", "colors": ["G"]}]},
+)
+u = body["analysis"]["segments"][0]
+check(
+    "单珠同珠位仍推荐",
+    u["status"] == "recommended" and u["recommended"]["start"] == 1,
+)
+status, body = call("POST", f"/api/work-orders/{body['work_order']['id']}/register", {})
+check("单珠可正常登记完成", status == 200 and body["work_order_status"] == "completed")
+
 # H. 入参校验
 status, _ = call("POST", "/api/work-orders", {"base_colors": ["R"] * 81, "segments": []})
 check("81 颗拒绝 422", status == 422, str(status))

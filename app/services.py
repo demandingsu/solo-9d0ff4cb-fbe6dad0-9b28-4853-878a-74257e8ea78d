@@ -8,6 +8,12 @@ from typing import Any, Optional
 from . import db
 from .solver import AnalysisResult, Placement, SegmentAnalysis, analyze
 
+# 分析结果快照版本：
+# 旧版快照没有版本号，且未区分多珠回文段记号端在左/在右，可能给出错误的
+# forward 推荐；版本 2 起按“记号端物理朝向”判定，并对旧版已接多珠回文段
+# 标注记号端朝向待核。
+ANALYSIS_VERSION = 2
+
 
 class ServiceError(Exception):
     """带 HTTP 状态码的业务错误。"""
@@ -83,6 +89,20 @@ def _segment_analysis_to_dict(a: SegmentAnalysis) -> dict[str, Any]:
     }
 
 
+def _connected_to_dict(seg: dict[str, Any]) -> dict[str, Any]:
+    """已接珠段回显：旧版多珠回文段的朝向标为待核，占位与登记原样保留。"""
+    verified = seg.get("orientation_verified", True)
+    return {
+        "label": seg["label"],
+        "colors": seg["colors"],
+        "start": seg["connected_start"],
+        "end": seg["connected_end"],
+        "orientation": seg["connected_orientation"],
+        "orientation_status": "verified" if verified else "pending_review",
+        "orientation_verified": verified,
+    }
+
+
 def result_to_dict(result: AnalysisResult) -> dict[str, Any]:
     return {
         "base_length": result.base_length,
@@ -115,20 +135,23 @@ def compute_analysis(conn, work_order_id: int) -> dict[str, Any]:
         blocked_mask=blocked,
     )
     payload = result_to_dict(result)
-
-    # 已接珠段也回显在分析结果中，说明其固定位置与朝向
-    payload["connected"] = [
-        {
-            "label": s["label"],
-            "colors": s["colors"],
-            "start": s["connected_start"],
-            "end": s["connected_end"],
-            "orientation": s["connected_orientation"],
-        }
+    # 新增的待核朝向说明（旧工单）与修正后的待接段建议
+    pending_review = [
+        _connected_to_dict(s)
         for s in connected
+        if not s.get("orientation_verified", True)
     ]
+    if pending_review:
+        payload["orientation_pending_review"] = pending_review
+        note = (
+            "以下旧版已接珠段为多珠回文段，记号端朝向待人工核对："
+            + "、".join(s["label"] for s in pending_review)
+        )
+        payload["summary"] = (payload.get("summary") or "") + note + "。"
+    payload["connected"] = [_connected_to_dict(s) for s in connected]
     payload["work_order_id"] = work_order_id
     payload["work_order_status"] = work_order["status"]
+    payload["analysis_version"] = ANALYSIS_VERSION
 
     conn.execute(
         "INSERT INTO analyses (work_order_id, payload) VALUES (?, ?)",
@@ -144,6 +167,14 @@ def latest_analysis(conn, work_order_id: int) -> Optional[dict[str, Any]]:
         (work_order_id,),
     ).fetchone()
     return json.loads(row["payload"]) if row else None
+
+
+def ensure_current_analysis(conn, work_order_id: int) -> dict[str, Any]:
+    """打开工单时取分析：旧版快照按新规则重算，其余直接复用。"""
+    analysis = latest_analysis(conn, work_order_id)
+    if analysis is None or analysis.get("analysis_version") != ANALYSIS_VERSION:
+        return compute_analysis(conn, work_order_id)
+    return analysis
 
 
 # --------------------------------------------------------------------------- #
@@ -204,7 +235,7 @@ def register_connections(
         conn.execute(
             "UPDATE segments SET state = 'connected', "
             "connected_start = ?, connected_end = ?, connected_orientation = ?, "
-            "updated_at = datetime('now') WHERE id = ?",
+            "orientation_verified = 1, updated_at = datetime('now') WHERE id = ?",
             (
                 placement["start"],
                 placement["end"],

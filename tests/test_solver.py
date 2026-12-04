@@ -40,9 +40,9 @@ def test_multi_solution_no_recommendation():
 
 def test_forced_segment_recommended():
     # S1 只能在位置 1-2；S2 有多个候选，但完整摆法受 S1 约束
-    base = ["R", "G", "G", "R", "R"]
+    base = ["R", "G", "B", "R", "R"]
     result = analyze(
-        base, [("S1", ["G", "G"]), ("S2", ["R"])], blocked_mask=0
+        base, [("S1", ["G", "B"]), ("S2", ["R"])], blocked_mask=0
     )
     assert result.solvable
     s1 = next(s for s in result.segments if s.label == "S1")
@@ -98,15 +98,44 @@ def test_segment_longer_than_base():
     assert result.segments[0].status == "unplaceable"
 
 
-def test_palindrome_segment_dedup_to_one_placement():
-    # 回文段正反向珠序相同，同一起始位置只保留一个放置 => 唯一物理摆法可推荐
+def test_multi_bead_palindrome_keeps_both_orientations():
+    # 多珠回文段从两头看珠序相同，正向与调头占用同一组珠位，但记号端在左/在右
+    # 是两种可区分摆法 => 不能推荐按正向接回，必须判为朝向不一致。
     base = ["R", "G", "G", "R", "B"]
+    cands = find_candidates(base, ["R", "G", "G", "R"], "S1", 0)
+    assert {(c.start, c.orientation) for c in cands} == {
+        (0, FORWARD),
+        (0, REVERSED),
+    }
+    result = analyze(base, [("S1", ["R", "G", "G", "R"])], blocked_mask=0)
+    assert result.solvable
+    assert len(result.arrangements) == 2
+    s1 = result.segments[0]
+    assert s1.status == "ambiguous"
+    assert s1.recommended is None
+
+
+def test_single_bead_same_position_is_one_placement():
+    # 单珠段两端重合，同一珠位的正向/调头是同一种物理摆法，去重后仍可推荐。
+    base = ["R", "G", "B"]
+    cands = find_candidates(base, ["G"], "S1", 0)
+    assert {(c.start, c.orientation) for c in cands} == {(1, FORWARD)}
+    result = analyze(base, [("S1", ["G"])], blocked_mask=0)
+    assert result.solvable and len(result.arrangements) == 1
+    assert result.segments[0].status == "recommended"
+    assert result.segments[0].recommended.start == 1
+
+
+def test_multi_bead_palindrome_at_multiple_positions_ambiguous():
+    # 多珠回文段每处都同时有两种朝向，任何摆法都不一致 => 不推荐、不可登记。
+    base = ["R", "G", "G", "R", "G", "G", "R"]
     result = analyze(base, [("S1", ["R", "G", "G", "R"])], blocked_mask=0)
     assert result.solvable
     s1 = result.segments[0]
-    assert s1.candidate_count == 1
-    assert s1.status == "recommended"
-    assert s1.recommended.start == 0
+    assert s1.status == "ambiguous"
+    starts = {(c.start, c.orientation) for c in s1.candidates}
+    assert (0, FORWARD) in starts and (0, REVERSED) in starts
+    assert (3, FORWARD) in starts and (3, REVERSED) in starts
 
 
 def test_non_palindrome_two_positions_ambiguous():
@@ -141,9 +170,9 @@ def test_truncated_enumeration_never_recommends():
 
 def test_connected_segments_are_blockers():
     # 位置 0-1 被已接珠段占用，待接段只能在剩余位置找吻合
-    base = ["R", "R", "G", "G", "B"]
+    base = ["R", "R", "G", "B", "B"]
     blocked = (1 << 0) | (1 << 1)
-    result = analyze(base, [("S1", ["G", "G"])], blocked_mask=blocked)
+    result = analyze(base, [("S1", ["G", "B"])], blocked_mask=blocked)
     assert result.solvable
     s1 = result.segments[0]
     assert s1.status == "recommended"
@@ -167,7 +196,9 @@ def test_brute_force_equivalence():
             segs.append((f"S{i}", [rng.choice(palette) for _ in range(L)]))
         result = analyze(base, segs, blocked_mask=0)
 
-        # 独立暴力枚举：直接在原串每个位置试两种朝向，再做笛卡尔积过滤
+        # 独立暴力枚举：直接在原串每个位置试两种朝向，再做笛卡尔积过滤。
+        # 单珠段两端重合，同位置的 forward/reversed 是同一种物理摆法，去重为 forward；
+        # 多珠段（含多珠回文段）两种朝向即使珠序相同也分别计为不同摆法。
         def raw_candidates(colors):
             L = len(colors)
             out = []
@@ -176,11 +207,9 @@ def test_brute_force_equivalence():
                     seq = colors if ori == FORWARD else list(reversed(colors))
                     if all(base[start + k] == seq[k] for k in range(L)):
                         out.append((start, ori))
-            # 回文段同位置两朝向物理等价，去重为 forward
-            dedup = {}
-            for start, ori in out:
-                dedup.setdefault(start, (start, FORWARD))
-            return list(dedup.values())
+            if L == 1:
+                return [(start, FORWARD) for start, _ in out]
+            return out
 
         brute_cands = [raw_candidates(colors) for _, colors in segs]
         brute_solutions = []

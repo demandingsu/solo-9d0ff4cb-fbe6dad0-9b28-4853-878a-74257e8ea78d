@@ -252,3 +252,172 @@ def test_reversed_segment_end_to_end(client):
     assert s1["status"] == "recommended"
     assert s1["recommended"]["orientation"] == "reversed"
     assert s1["recommended"]["start"] == 1
+
+
+def test_multi_bead_palindrome_not_recommended_or_registrable(client):
+    # 多珠回文段两种记号端朝向都吻合同一组珠位 => 不推荐，登记也被拒绝
+    data = _create(
+        client,
+        ["R", "G", "G", "R", "B"],
+        [{"label": "P", "colors": ["R", "G", "G", "R"]}],
+    )
+    ana = data["analysis"]
+    assert ana["solvable"] and ana["arrangement_count"] == 2
+    p = ana["segments"][0]
+    assert p["status"] == "ambiguous" and p["recommended"] is None
+    assert {(c["start"], c["orientation"]) for c in p["candidates"]} == {
+        (0, "forward"),
+        (0, "reversed"),
+    }
+    resp = client.post(
+        f"/api/work-orders/{data['work_order']['id']}/register", json={}
+    )
+    assert resp.status_code == 409
+
+
+def test_single_bead_still_recommended(client):
+    # 单珠段同一珠位仍只算一种物理摆法，可正常推荐登记
+    data = _create(client, ["R", "G", "B"], [{"label": "S1", "colors": ["G"]}])
+    s1 = data["analysis"]["segments"][0]
+    assert s1["status"] == "recommended" and s1["recommended"]["start"] == 1
+    resp = client.post(
+        f"/api/work-orders/{data['work_order']['id']}/register", json={}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["work_order_status"] == "completed"
+
+
+def test_legacy_db_current_analysis_reflects_new_rules(client, monkeypatch):
+    # 旧库中可能存在旧版按 forward 登记的已接多珠回文段与旧版分析快照：
+    # 打开工单时须按新规则重算未接段建议，并把旧已接段的记号端朝向标为待核。
+    import json
+
+    from app import db as db_module
+
+    data = _create(
+        client,
+        ["R", "G", "G", "R", "B", "Y"],
+        [
+            {"label": "P", "colors": ["R", "G", "G", "R"]},
+            {"label": "Y", "colors": ["Y"]},
+        ],
+    )
+    wid = data["work_order"]["id"]
+    with db_module.connect() as conn:
+        conn.execute(
+            "UPDATE segments SET state = 'connected', connected_start = 0, "
+            "connected_end = 3, connected_orientation = 'forward', "
+            "orientation_verified = 0 "
+            "WHERE work_order_id = ? AND label = 'P'",
+            (wid,),
+        )
+        # 模拟旧库：分析快照无版本号，且缺少待核标记
+        conn.execute(
+            "INSERT INTO analyses (work_order_id, payload) VALUES (?, ?)",
+            (wid, json.dumps({"solvable": True, "summary": "旧版分析"})),
+        )
+        conn.commit()
+
+    detail = client.get(f"/api/work-orders/{wid}").json()
+    ana = detail["latest_analysis"]
+    assert ana["analysis_version"] == 2
+    # 旧已接段占位保留，朝向待核
+    p = next(c for c in ana["connected"] if c["label"] == "P")
+    assert p["start"] == 0 and p["end"] == 3
+    assert p["orientation"] == "forward"
+    assert p["orientation_status"] == "pending_review"
+    assert ana["orientation_pending_review"][0]["label"] == "P"
+    # 详情中的珠段行也标出待核（仅已接段有朝向状态）
+    seg_p = next(s for s in detail["segments"] if s["label"] == "P")
+    assert seg_p["orientation_status"] == "pending_review"
+    assert next(
+        s for s in detail["segments"] if s["label"] == "Y"
+    )["orientation_status"] is None
+    # 其余待接段仍按剩余珠位（位置 4-5）分析，不受待核朝向影响
+    y = next(s for s in ana["segments"] if s["label"] == "Y")
+    assert y["status"] == "recommended" and y["recommended"]["start"] == 5
+
+
+def test_legacy_migration_marks_only_multi_bead_palindromes(tmp_path):
+    # 旧库缺 orientation_verified 列时原地迁移：多珠回文已接段标 0，
+    # 单珠与非回文已接段保持 1，且原登记位置/朝向不变。
+    import sqlite3
+
+    from app.db import init_db
+
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE work_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            base_colors TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            work_order_id INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            colors TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending',
+            connected_start INTEGER,
+            connected_end INTEGER,
+            connected_orientation TEXT,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(work_order_id, label)
+        );
+        CREATE TABLE analyses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            work_order_id INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE corrections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            work_order_id INTEGER NOT NULL,
+            segment_label TEXT NOT NULL,
+            action TEXT NOT NULL,
+            old_colors TEXT,
+            new_colors TEXT,
+            note TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO work_orders (base_colors) VALUES ('["R","G","G","R"]');
+        INSERT INTO segments
+            (work_order_id, label, colors, state, connected_start, connected_end, connected_orientation)
+        VALUES
+            (1, 'P', '["R","G","G","R"]', 'connected', 0, 3, 'forward'),
+            (1, 'Q', '["G"]', 'pending', NULL, NULL, NULL),
+            (1, 'T', '["R","G"]', 'connected', 0, 1, 'forward');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    init_db(str(path))
+
+    conn = sqlite3.connect(path)
+    rows = conn.execute(
+        "SELECT label, connected_start, connected_end, "
+        "connected_orientation, orientation_verified FROM segments"
+    ).fetchall()
+    conn.close()
+    by_label = {
+        r[0]: {
+            "start": r[1],
+            "end": r[2],
+            "ori": r[3],
+            "verified": r[4],
+        }
+        for r in rows
+    }
+    assert by_label["P"]["verified"] == 0
+    assert (
+        by_label["P"]["start"],
+        by_label["P"]["end"],
+        by_label["P"]["ori"],
+    ) == (0, 3, "forward")
+    assert by_label["Q"]["verified"] == 1
+    assert by_label["T"]["verified"] == 1

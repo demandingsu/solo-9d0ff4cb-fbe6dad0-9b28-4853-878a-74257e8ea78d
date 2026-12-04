@@ -94,30 +94,34 @@ def find_candidates(
 ) -> list[Placement]:
     """找出珠段在原串上所有整段吻合且不与障碍重叠的放置（含两种朝向）。
 
-    回文段（正序 == 逆序）调头后珠序完全相同，记号端朝向在物理上不可区分，
-    因此同一起始位置的 forward/reversed 两个候选去重为一个 forward 放置，
-    避免把“同一物理摆法”误判成朝向不一致。
+    朝向是**记号端**的物理朝向，不能按珠色序列是否相同来合并：
+
+    * 正向 ``forward``：记号端在左；
+    * 调头 ``reversed``：记号端在右。
+
+    多珠回文段（如 ``["R","G","G","R"]``）从两头看珠色顺序相同，正向和调头都
+    能整段吻合，且占用同一组珠位；但记号端在左和在右是两种可区分的摆法，必须
+    分别保留，否则会把“朝向未定”误判成“正向确定”。只有单珠段两端重合，
+    同一珠位的 forward/reversed 才是同一种物理摆法，只保留一个。
     """
     length = len(colors)
     out: list[Placement] = []
-    seen_starts: set[int] = set()
 
     # 正向：记号端在左
     for start in _iter_matches(base, colors):
         mask = sum(1 << i for i in range(start, start + length))
-        if mask & blocked_mask == 0 and start not in seen_starts:
-            seen_starts.add(start)
+        if mask & blocked_mask == 0:
             out.append(
                 Placement(label, start, start + length - 1, FORWARD, mask)
             )
 
-    # 调头：记号端在右，比较的是逆序段；回文段会与正向命中同一起始位置，跳过
-    reversed_colors = list(reversed(colors))
-    if reversed_colors != colors:
+    # 调头：记号端在右，比较的是逆序段。多珠回文段会与正向命中同一起始位置，
+    # 但朝向不同，仍需保留；单珠段两端重合，跳过以免重复计一种物理摆法。
+    if length > 1:
+        reversed_colors = list(reversed(colors))
         for start in _iter_matches(base, reversed_colors):
             mask = sum(1 << i for i in range(start, start + length))
-            if mask & blocked_mask == 0 and start not in seen_starts:
-                seen_starts.add(start)
+            if mask & blocked_mask == 0:
                 out.append(
                     Placement(label, start, start + length - 1, REVERSED, mask)
                 )

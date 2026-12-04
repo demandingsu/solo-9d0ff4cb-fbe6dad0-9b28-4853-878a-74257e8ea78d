@@ -22,15 +22,17 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="项链复串工单 API",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
     description=(
         "项链断线后，将仍串在残线上的珠段重新接回原串。\n\n"
         "- 录入从扣头起的原串珠色（最多 80 颗）与最多 8 个珠段；\n"
         "- 珠段从记号端起录珠色，可调头，须整段吻合、互不重叠；\n"
-        "- 仅推荐在所有可行摆法中位置与朝向都一致的珠段；\n"
+        "- 朝向指记号端在左（forward）/在右（reversed）；多珠回文段两头珠序相同，"
+        "但两种记号端摆法都算可行，不能据此推荐按正向接回；\n"
+        "- 仅推荐在所有可行摆法中位置与记号端朝向都一致的珠段；\n"
         "- 未接珠段可更正珠色或移除；更正无解时自动退回并保留原工单与建议；\n"
-        "- 已接珠段按原位置和朝向固定保留。"
+        "- 已接珠段按原位置和朝向固定保留；旧版已接的多珠回文段标为记号端朝向待核。"
     ),
 )
 
@@ -77,7 +79,7 @@ def get_work_order(work_order_id: int) -> dict:
     with db.get_conn() as conn:
         work_order = services.get_work_order(conn, work_order_id)
         segments = services.list_segments(conn, work_order_id)
-        analysis = services.latest_analysis(conn, work_order_id)
+        analysis = services.ensure_current_analysis(conn, work_order_id)
         return {
             "work_order": work_order,
             "segments": segments,
